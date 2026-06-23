@@ -63,6 +63,7 @@ use crate::{
         BoxedConnectorLayer, BoxedConnectorService, Conn, Unnameable, connector::Connector,
         http::HttpConnect, net::SocketBindOptions,
     },
+    connect::{DynHostConnector, HostConnector},
     dns::{DnsResolverWithOverrides, DynResolver, GaiResolver, IntoResolve, Resolve},
     error::{self, Error},
     header::OrigHeaderMap,
@@ -206,6 +207,7 @@ struct Config {
     hickory_dns: bool,
     dns_overrides: HashMap<Cow<'static, str>, Vec<SocketAddr>>,
     dns_resolver: Option<Arc<dyn Resolve>>,
+    host_connector: Option<DynHostConnector>,
     http_version_pref: HttpVersionPref,
     https_only: bool,
     layers: Vec<BoxedClientServiceLayer>,
@@ -292,6 +294,7 @@ impl Client {
                 cookie_store: None,
                 dns_overrides: HashMap::new(),
                 dns_resolver: None,
+                host_connector: None,
                 http_version_pref: HttpVersionPref::All,
                 https_only: false,
                 http1_options: None,
@@ -534,6 +537,7 @@ impl ClientBuilder {
                     http.set_send_buffer_size(config.tcp_send_buffer_size);
                     http.set_recv_buffer_size(config.tcp_recv_buffer_size);
                     http.set_happy_eyeballs_timeout(config.tcp_happy_eyeballs_timeout);
+                    http.set_host_connector(config.host_connector.clone());
 
                     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
                     http.set_tcp_user_timeout(config.tcp_user_timeout);
@@ -1050,6 +1054,16 @@ impl ClientBuilder {
     #[inline]
     pub fn connect_timeout(mut self, timeout: Duration) -> ClientBuilder {
         self.config.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Set a connector that receives the original request host and port before TLS is negotiated.
+    #[inline]
+    pub fn host_connector<C>(mut self, connector: C) -> ClientBuilder
+    where
+        C: HostConnector,
+    {
+        self.config.host_connector = Some(Arc::new(connector));
         self
     }
 

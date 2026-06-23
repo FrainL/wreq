@@ -304,6 +304,7 @@ mod ext;
 mod config;
 mod client;
 mod conn;
+pub mod connect;
 mod error;
 mod group;
 mod into_uri;

@@ -1,5 +1,7 @@
 use std::{
+    fmt,
     future::Future,
+    io,
     marker::PhantomData,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
@@ -14,19 +16,23 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tower::{BoxError, Service};
 
 use super::{
-    Connection,
+    Connected, Connection, TlsInfoFactory,
     net::{
         SocketBindOptions,
         tcp::{ConnectError, ConnectingTcp, TcpConnector, TcpKeepaliveOptions, TcpOptions},
     },
 };
-use crate::dns::{self, DnsResolver};
+use crate::{
+    connect::{BoxHostConnection, DynHostConnector, HostConnectTarget},
+    dns::{self, DnsResolver},
+};
 
 static INVALID_NOT_HTTP: &str = "invalid URI, scheme is not http";
 static INVALID_MISSING_SCHEME: &str = "invalid URI, scheme is missing";
 static INVALID_MISSING_HOST: &str = "invalid URI, host is missing";
 
-type ConnectResult<S> = Result<<S as TcpConnector>::Connection, ConnectError>;
+type ConnectResult<S> =
+    Result<HttpConnectorConnection<<S as TcpConnector>::Connection>, ConnectError>;
 type BoxConnecting<S> = Pin<Box<dyn Future<Output = ConnectResult<S>> + Send>>;
 
 /// A trait for configuring HTTP transport options on a [`Service<Uri>`] connector.
@@ -116,6 +122,7 @@ pub struct HttpConnector<R, S> {
     options: Arc<TcpOptions>,
     resolver: R,
     connector: S,
+    host_connector: Option<DynHostConnector>,
 }
 
 /// Extra information about the transport when an HttpConnector is used.
@@ -165,7 +172,13 @@ impl<R, S> HttpConnector<R, S> {
             }),
             resolver,
             connector,
+            host_connector: None,
         }
+    }
+
+    /// Set a custom connector that receives the original request host and port.
+    pub fn set_host_connector(&mut self, connector: Option<DynHostConnector>) {
+        self.host_connector = connector;
     }
 
     fn config_mut(&mut self) -> &mut TcpOptions {
@@ -342,7 +355,7 @@ where
     S: TcpConnector,
     S::TcpStream: From<socket2::Socket>,
 {
-    type Response = S::Connection;
+    type Response = HttpConnectorConnection<S::Connection>;
     type Error = ConnectError;
     type Future = HttpConnecting<R, S>;
 
@@ -355,10 +368,25 @@ where
         let mut this = self.clone();
 
         let fut = async move {
-            let options = &this.options;
+            let options = this.options.clone();
 
-            let (host, port) = get_host_port(options, &dst)?;
+            let (host, port) = get_host_port(&options, &dst)?;
             let host = host.trim_start_matches('[').trim_end_matches(']');
+
+            if let Some(host_connector) = this.host_connector.clone() {
+                let timeout = options.connect_timeout;
+                let target = HostConnectTarget {
+                    host: host.to_owned(),
+                    port,
+                    timeout,
+                };
+                return host_connector
+                    .connect(target)
+                    .await
+                    .map(HostConnectorConnection::new)
+                    .map(HttpConnectorConnection::host)
+                    .map_err(|source| ConnectError::new("host connector error", source));
+            }
 
             let addrs = if let Some(addrs) = dns::SocketAddrs::try_parse(host, port) {
                 addrs
@@ -375,15 +403,230 @@ where
                 dns::SocketAddrs::new(addrs)
             };
 
-            ConnectingTcp::new(addrs, options, this.connector)
-                .connect(options)
+            ConnectingTcp::new(addrs, &options, this.connector)
+                .connect(&options)
                 .await
+                .map(HttpConnectorConnection::tcp)
         };
 
         HttpConnecting {
             fut: Box::pin(fut),
             _marker: PhantomData,
         }
+    }
+}
+
+pub struct HttpConnectorConnection<T> {
+    kind: HttpConnectorConnectionKind<T>,
+}
+
+enum HttpConnectorConnectionKind<T> {
+    Tcp(T),
+    Host(HostConnectorConnection),
+}
+
+impl<T> HttpConnectorConnection<T> {
+    fn tcp(connection: T) -> Self {
+        Self {
+            kind: HttpConnectorConnectionKind::Tcp(connection),
+        }
+    }
+
+    fn host(connection: HostConnectorConnection) -> Self {
+        Self {
+            kind: HttpConnectorConnectionKind::Host(connection),
+        }
+    }
+}
+
+impl<T> fmt::Debug for HttpConnectorConnection<T>
+where
+    T: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => f
+                .debug_tuple("HttpConnectorConnection::Tcp")
+                .field(connection)
+                .finish(),
+            HttpConnectorConnectionKind::Host(connection) => f
+                .debug_tuple("HttpConnectorConnection::Host")
+                .field(connection)
+                .finish(),
+        }
+    }
+}
+
+impl<T> Connection for HttpConnectorConnection<T>
+where
+    T: Connection,
+{
+    fn connected(&self) -> Connected {
+        match &self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => connection.connected(),
+            HttpConnectorConnectionKind::Host(connection) => connection.connected(),
+        }
+    }
+}
+
+impl<T> TlsInfoFactory for HttpConnectorConnection<T> where T: TlsInfoFactory {}
+
+impl<T> AsyncRead for HttpConnectorConnection<T>
+where
+    T: AsyncRead + Unpin,
+{
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match &mut self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => Pin::new(connection).poll_read(cx, buf),
+            HttpConnectorConnectionKind::Host(connection) => {
+                Pin::new(connection).poll_read(cx, buf)
+            }
+        }
+    }
+}
+
+impl<T> AsyncWrite for HttpConnectorConnection<T>
+where
+    T: AsyncWrite + Unpin,
+{
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => {
+                Pin::new(connection).poll_write(cx, buf)
+            }
+            HttpConnectorConnectionKind::Host(connection) => {
+                Pin::new(connection).poll_write(cx, buf)
+            }
+        }
+    }
+
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => Pin::new(connection).poll_flush(cx),
+            HttpConnectorConnectionKind::Host(connection) => Pin::new(connection).poll_flush(cx),
+        }
+    }
+
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => Pin::new(connection).poll_shutdown(cx),
+            HttpConnectorConnectionKind::Host(connection) => Pin::new(connection).poll_shutdown(cx),
+        }
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        match &self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => connection.is_write_vectored(),
+            HttpConnectorConnectionKind::Host(connection) => connection.is_write_vectored(),
+        }
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => {
+                Pin::new(connection).poll_write_vectored(cx, bufs)
+            }
+            HttpConnectorConnectionKind::Host(connection) => {
+                Pin::new(connection).poll_write_vectored(cx, bufs)
+            }
+        }
+    }
+}
+
+impl HttpConnectorConnection<::tokio::net::TcpStream> {
+    pub(crate) fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        match &self.kind {
+            HttpConnectorConnectionKind::Tcp(connection) => connection.set_nodelay(nodelay),
+            HttpConnectorConnectionKind::Host(_) => Ok(()),
+        }
+    }
+}
+
+struct HostConnectorConnection {
+    inner: BoxHostConnection,
+}
+
+impl HostConnectorConnection {
+    fn new(inner: BoxHostConnection) -> Self {
+        Self { inner }
+    }
+}
+
+impl fmt::Debug for HostConnectorConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("HostConnectorConnection")
+    }
+}
+
+impl Connection for HostConnectorConnection {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl TlsInfoFactory for HostConnectorConnection {}
+
+impl AsyncRead for HostConnectorConnection {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.inner.as_mut().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HostConnectorConnection {
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.as_mut().poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.as_mut().poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.as_mut().poll_shutdown(cx)
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.as_mut().poll_write_vectored(cx, bufs)
     }
 }
 
